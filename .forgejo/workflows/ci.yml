@@ -1,0 +1,201 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: aio
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    outputs:
+      has_test_crates: ${{ steps.detect.outputs.has_test_crates }}
+      has_publish_crates: ${{ steps.detect.outputs.has_publish_crates }}
+      test_crates: ${{ steps.detect.outputs.test_crates }}
+      publish_crates: ${{ steps.detect.outputs.publish_crates }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run CI script tests
+        run: node --test scripts/ci/publish.test.mjs
+
+      - name: Build crate matrix
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module -e '
+          import { execFileSync } from "node:child_process";
+          import { appendFileSync } from "node:fs";
+          import { dirname, relative } from "node:path";
+          const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], { encoding: "utf8" }));
+          const members = new Set(metadata.workspace_members);
+          const crates = metadata.packages
+            .filter((pkg) => members.has(pkg.id))
+            .sort((left, right) => dirname(left.manifest_path).localeCompare(dirname(right.manifest_path)));
+          const testCrates = crates.map((pkg) => relative(metadata.workspace_root, dirname(pkg.manifest_path)));
+          const publishCrates = crates.filter((pkg) => pkg.publish === null || pkg.publish.length > 0).map((pkg) => relative(metadata.workspace_root, dirname(pkg.manifest_path)));
+          const lines = [
+            `has_test_crates=${testCrates.length > 0 ? "true" : "false"}`,
+            `has_publish_crates=${publishCrates.length > 0 ? "true" : "false"}`,
+            `test_crates=${JSON.stringify(testCrates)}`,
+            `publish_crates=${JSON.stringify(publishCrates)}`,
+          ];
+          appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join("\n")}\n`, "utf8");
+          '
+
+  test:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.has_test_crates == 'true' }}
+    runs-on: aio
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    name: test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if pkg-config --modversion libudev >/dev/null 2>&1; then
+            echo "libudev found via pkg-config: $(pkg-config --modversion libudev)"
+            exit 0
+          fi
+          echo "libudev missing; extracting libudev-dev locally"
+          tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bevy-libudev.XXXXXX")"
+          echo "LIBUDEV_TMP=$tmp" >> "$GITHUB_ENV"
+          (cd "$tmp" && apt-get download libudev-dev)
+          dpkg-deb -x "$tmp"/libudev-dev_*.deb "$tmp/root"
+          pc="$(find "$tmp/root" -name libudev.pc -print -quit)"
+          sed -i -e "s|^prefix=/usr|prefix=$tmp/root/usr|" -e "s|^exec_prefix=/usr|exec_prefix=$tmp/root/usr|" -e "s|^libdir=/usr|libdir=$tmp/root/usr|" -e "s|^includedir=/usr|includedir=$tmp/root/usr|" "$pc"
+          libdir="$(sed -n 's|^libdir=||p' "$pc")"
+          runtime_so="$(find /usr/lib /lib -name "libudev.so.1" 2>/dev/null | head -n 1)"
+          if [ -z "$runtime_so" ]; then
+            echo "libudev runtime (libudev.so.1) not found; cannot link extracted libudev-dev" >&2
+            exit 1
+          fi
+          ln -sf "$runtime_so" "$libdir/libudev.so.1"
+          test -e "$libdir/libudev.so"
+          export PKG_CONFIG_PATH="$(dirname "$pc")${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          pkg-config --modversion libudev
+          printf '#include <libudev.h>\nint main(void) { return 0; }\n' > "$tmp/probe.c"
+          trace="$(${CC:-cc} $(pkg-config --cflags libudev) "$tmp/probe.c" $(pkg-config --libs libudev) -Wl,--trace -o "$tmp/probe" 2>&1)"
+          case "$trace" in
+            *"$libdir/libudev.so"*) ;;
+            *)
+              echo "linker did not use extracted libudev at $libdir/libudev.so" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Run crate tests
+        shell: bash
+        env:
+          TEST_CRATES: ${{ needs.prepare.outputs.test_crates }}
+        run: |
+          set -euo pipefail
+          node scripts/ci/publish.mjs test --crates-json "$TEST_CRATES"
+
+      - name: Clean up libudev extraction
+        if: always() && env.LIBUDEV_TMP != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$LIBUDEV_TMP" in
+            "${RUNNER_TEMP:-/tmp}"/bevy-libudev.*) rm -rf "$LIBUDEV_TMP" ;;
+            *)
+              echo "Refusing cleanup outside owned temp prefix: $LIBUDEV_TMP" >&2
+              exit 1
+              ;;
+          esac
+
+  package:
+    needs: [prepare, test]
+    if: ${{ needs.prepare.outputs.has_publish_crates == 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    runs-on: aio
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    name: package (${{ matrix.crate }})
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ${{ fromJson(needs.prepare.outputs.publish_crates) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if pkg-config --modversion libudev >/dev/null 2>&1; then
+            echo "libudev found via pkg-config: $(pkg-config --modversion libudev)"
+            exit 0
+          fi
+          echo "libudev missing; extracting libudev-dev locally"
+          tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bevy-libudev.XXXXXX")"
+          echo "LIBUDEV_TMP=$tmp" >> "$GITHUB_ENV"
+          (cd "$tmp" && apt-get download libudev-dev)
+          dpkg-deb -x "$tmp"/libudev-dev_*.deb "$tmp/root"
+          pc="$(find "$tmp/root" -name libudev.pc -print -quit)"
+          sed -i -e "s|^prefix=/usr|prefix=$tmp/root/usr|" -e "s|^exec_prefix=/usr|exec_prefix=$tmp/root/usr|" -e "s|^libdir=/usr|libdir=$tmp/root/usr|" -e "s|^includedir=/usr|includedir=$tmp/root/usr|" "$pc"
+          libdir="$(sed -n 's|^libdir=||p' "$pc")"
+          runtime_so="$(find /usr/lib /lib -name "libudev.so.1" 2>/dev/null | head -n 1)"
+          if [ -z "$runtime_so" ]; then
+            echo "libudev runtime (libudev.so.1) not found; cannot link extracted libudev-dev" >&2
+            exit 1
+          fi
+          ln -sf "$runtime_so" "$libdir/libudev.so.1"
+          test -e "$libdir/libudev.so"
+          export PKG_CONFIG_PATH="$(dirname "$pc")${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          pkg-config --modversion libudev
+          printf '#include <libudev.h>\nint main(void) { return 0; }\n' > "$tmp/probe.c"
+          trace="$(${CC:-cc} $(pkg-config --cflags libudev) "$tmp/probe.c" $(pkg-config --libs libudev) -Wl,--trace -o "$tmp/probe" 2>&1)"
+          case "$trace" in
+            *"$libdir/libudev.so"*) ;;
+            *)
+              echo "linker did not use extracted libudev at $libdir/libudev.so" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Verify package contents
+        shell: bash
+        env:
+          CRATE: ${{ matrix.crate }}
+        run: |
+          set -euo pipefail
+          cargo package --manifest-path "$CRATE/Cargo.toml" --allow-dirty
+
+      - name: Clean up libudev extraction
+        if: always() && env.LIBUDEV_TMP != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$LIBUDEV_TMP" in
+            "${RUNNER_TEMP:-/tmp}"/bevy-libudev.*) rm -rf "$LIBUDEV_TMP" ;;
+            *)
+              echo "Refusing cleanup outside owned temp prefix: $LIBUDEV_TMP" >&2
+              exit 1
+              ;;
+          esac
