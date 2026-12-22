@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 
 import { appendFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";

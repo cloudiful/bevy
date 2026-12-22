@@ -29,14 +29,14 @@ jobs:
           persist-credentials: false
 
       - name: Run CI script tests
-        run: node --test scripts/ci/publish.test.mjs
+        run: bun test scripts/ci/publish.test.mjs
 
       - name: Build crate matrix
         id: detect
         shell: bash
         run: |
           set -euo pipefail
-          node --input-type=module -e '
+          bun -e '
           import { execFileSync } from "node:child_process";
           import { appendFileSync } from "node:fs";
           import { dirname, relative } from "node:path";
@@ -111,7 +111,7 @@ jobs:
           TEST_CRATES: ${{ needs.prepare.outputs.test_crates }}
         run: |
           set -euo pipefail
-          node scripts/ci/publish.mjs test --crates-json "$TEST_CRATES"
+          bun scripts/ci/publish.mjs test --crates-json "$TEST_CRATES"
 
       - name: Clean up libudev extraction
         if: always() && env.LIBUDEV_TMP != ''
